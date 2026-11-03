@@ -10,17 +10,8 @@ CPU container costs a fraction of an A10G for a portfolio's traffic.
 
 import base64
 import io
-from typing import Literal
 
 import modal
-import numpy as np
-import soundfile as sf
-import torch
-import torchaudio.functional as AF
-from pydantic import BaseModel
-
-from audio import QUIET_DBFS, SAMPLE_RATE, UNSURE_BELOW, LogMel, rms_dbfs, windows
-from model import AudioCNN
 
 app = modal.App("WhatsThisSound")
 image = (
@@ -32,15 +23,21 @@ image = (
 
 model_volume = modal.Volume.from_name("esc-model")
 
+# Heavy imports exist only inside the container; locally `modal deploy`
+# just needs to read the app definition.
+with image.imports():
+    import numpy as np
+    import soundfile as sf
+    import torch
+    import torchaudio.functional as AF
+
+    from audio import QUIET_DBFS, SAMPLE_RATE, UNSURE_BELOW, LogMel, rms_dbfs, windows
+    from model import AudioCNN
+
 MAX_SECONDS = 12  # anything longer is trimmed, not rejected
 
 
-class InferenceRequest(BaseModel):
-    data: str | None = None
-    mode: Literal["full", "lite", "warm"] = "full"
-
-
-def _downsample(spec: np.ndarray, rows: int = 32, cols: int = 64) -> list[list[float]]:
+def _downsample(spec, rows: int = 32, cols: int = 64) -> list[list[float]]:
     """Averages a [mels, frames] spectrogram down to a small grid for display."""
     r = np.array_split(spec, rows, axis=0)
     grid = np.stack([np.stack([c.mean() for c in np.array_split(band, cols, axis=1)]) for band in r])
@@ -67,25 +64,30 @@ class AudioClassifier:
         torch.set_num_threads(2)
 
     @modal.fastapi_endpoint(method="POST")
-    def inference(self, request: InferenceRequest):
-        if request.mode == "warm" or not request.data:
+    def inference(self, request: dict):
+        # Body: {"data": <base64 wav>, "mode": "full" | "lite" | "warm"}
+        mode = request.get("mode", "full")
+        if mode not in ("full", "lite", "warm"):
+            mode = "full"
+        data = request.get("data")
+        if mode == "warm" or not isinstance(data, str) or not data:
             return {"status": "warm"}
 
-        audio, sr = sf.read(io.BytesIO(base64.b64decode(request.data)), dtype="float32")
+        audio, sr = sf.read(io.BytesIO(base64.b64decode(data)), dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         audio = audio[: MAX_SECONDS * sr]
         if sr != SAMPLE_RATE:
             audio = AF.resample(torch.from_numpy(audio), sr, SAMPLE_RATE).numpy()
 
-        if request.mode == "lite" and rms_dbfs(audio) < QUIET_DBFS:
+        if mode == "lite" and rms_dbfs(audio) < QUIET_DBFS:
             return {"status": "quiet"}
 
         wave = torch.from_numpy(np.ascontiguousarray(audio)).unsqueeze(0)
         specs = torch.stack([self.to_mel(w) for w in windows(wave)])
 
         with torch.no_grad():
-            if request.mode == "lite":
+            if mode == "lite":
                 logits = self.model(specs).mean(dim=0)
                 feature_maps = None
             else:
@@ -99,7 +101,7 @@ class AudioClassifier:
             for p, i in zip(top_p, top_i)
         ]
 
-        if request.mode == "lite":
+        if mode == "lite":
             return {
                 "status": "unsure" if guesses[0]["confidence"] < UNSURE_BELOW else "ok",
                 "guesses": guesses,
