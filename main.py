@@ -1,142 +1,126 @@
-import io
+"""Inference endpoint for What's This Sound.
 
-import librosa
-import modal
-import torch.nn as nn
-import torchaudio.transforms as T
-import torch
-import requests
-from pydantic import BaseModel
-from model import AudioCNN
+POST {"data": <base64 wav>}                 full response for the original app
+POST {"data": <base64 wav>, "mode": "lite"} top-3 + a small spectrogram, for krishkoria.com
+POST {"mode": "warm"}                        starts a container, classifies nothing
+
+Runs on CPU: one 5s clip through this CNN takes well under a second, and a
+CPU container costs a fraction of an A10G for a portfolio's traffic.
+"""
+
 import base64
-import soundfile as sf
-import numpy as np
+import io
+from typing import Literal
 
+import modal
+import numpy as np
+import soundfile as sf
+import torch
+import torchaudio.functional as AF
+from pydantic import BaseModel
+
+from audio import QUIET_DBFS, SAMPLE_RATE, UNSURE_BELOW, LogMel, rms_dbfs, windows
+from model import AudioCNN
 
 app = modal.App("WhatsThisSound")
-image = (modal.Image.debian_slim()
-         .pip_install_from_requirements("requirements.txt")
-         .apt_install(["libsndfile1"])
-         .add_local_python_source("model"))
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install(["libsndfile1"])
+    .uv_pip_install(requirements=["requirements.txt"])
+    .add_local_python_source("model", "audio")
+)
 
 model_volume = modal.Volume.from_name("esc-model")
 
-class AudioProcessor:
-    def __init__(self):
-        self.transform = nn.Sequential(
-            T.MelSpectrogram(
-                sample_rate=44100,
-                n_fft=1024,
-                hop_length=512,
-                n_mels=128,
-                f_min=0,
-                f_max=11025
-            ),
-            T.AmplitudeToDB()
-        )
-    def process_chunk(self, data):
-        waveform = torch.from_numpy(data).float()
-        waveform = waveform.unsqueeze(0)
-        mel_spectrogram = self.transform(waveform)
-        return mel_spectrogram.unsqueeze(0)
+MAX_SECONDS = 12  # anything longer is trimmed, not rejected
+
 
 class InferenceRequest(BaseModel):
-    data: str
+    data: str | None = None
+    mode: Literal["full", "lite", "warm"] = "full"
 
-@app.cls(image=image, volumes={"/models":model_volume}, gpu="A10G", scaledown_window=15)
+
+def _downsample(spec: np.ndarray, rows: int = 32, cols: int = 64) -> list[list[float]]:
+    """Averages a [mels, frames] spectrogram down to a small grid for display."""
+    r = np.array_split(spec, rows, axis=0)
+    grid = np.stack([np.stack([c.mean() for c in np.array_split(band, cols, axis=1)]) for band in r])
+    lo, hi = float(grid.min()), float(grid.max())
+    return np.round((grid - lo) / (hi - lo + 1e-6), 3).tolist()
+
+
+@app.cls(
+    image=image,
+    volumes={"/models": model_volume},
+    cpu=2.0,
+    memory=2048,
+    scaledown_window=300,
+)
 class AudioClassifier:
     @modal.enter()
     def load(self):
-        print("Loading models on enter")
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        checkpoint = torch.load("/models/best_model.pth", map_location=self.device)
-        self.classes = checkpoint['classes']
+        ckpt = torch.load("/models/best_model.pth", map_location="cpu")
+        self.classes = ckpt["classes"]
         self.model = AudioCNN(num_classes=len(self.classes))
-        self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.model.to(self.device)
+        self.model.load_state_dict(ckpt["model_state_dict"])
         self.model.eval()
-        self.audio_processor = AudioProcessor()
-        print("Model loaded on enter")
+        self.to_mel = LogMel()
+        torch.set_num_threads(2)
 
     @modal.fastapi_endpoint(method="POST")
     def inference(self, request: InferenceRequest):
-        print("Received inference request")
-        audio_bytes = base64.b64decode(request.data)
-        audio_data, sample_rate = sf.read(io.BytesIO(audio_bytes), dtype='float32')
-        if audio_data.ndim > 1:
-            audio_data = audio_data.mean(axis=1)
-        if sample_rate != 44100:
-            audio_data = librosa.resample(
-                y=audio_data, orig_sr=sample_rate, target_sr=44100)
+        if request.mode == "warm" or not request.data:
+            return {"status": "warm"}
 
-        spectrogram = self.audio_processor.process_chunk(audio_data)
-        spectrogram = spectrogram.to(self.device)
+        audio, sr = sf.read(io.BytesIO(base64.b64decode(request.data)), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        audio = audio[: MAX_SECONDS * sr]
+        if sr != SAMPLE_RATE:
+            audio = AF.resample(torch.from_numpy(audio), sr, SAMPLE_RATE).numpy()
+
+        if request.mode == "lite" and rms_dbfs(audio) < QUIET_DBFS:
+            return {"status": "quiet"}
+
+        wave = torch.from_numpy(np.ascontiguousarray(audio)).unsqueeze(0)
+        specs = torch.stack([self.to_mel(w) for w in windows(wave)])
 
         with torch.no_grad():
-            output, feature_maps = self.model(spectrogram, return_feature_maps=True)
-            output = torch.nan_to_num(output)
-            probabilities = torch.softmax(output, dim=1)
-            top3_probs, top3_indicies = torch.topk(probabilities[0], 3)
-
-            predictions = [{"class": self.classes[idx.item()], "confidence": prob.item()}
-                           for prob, idx in zip(top3_probs, top3_indicies)]
-            viz_data = {}
-            for name, tensor in feature_maps.items():
-                if tensor.dim() == 4:
-                    aggregated_tensor = torch.mean(tensor, dim=1)
-                    squeezed_tensor = aggregated_tensor.squeeze(0)
-                    numpy_array = squeezed_tensor.cpu().numpy()
-                    clean_array = np.nan_to_num(numpy_array)
-                    viz_data[name] = {
-                        "shape": list(clean_array.shape),
-                        "values": clean_array.tolist()
-                    }
-            spectrogram_np = spectrogram.squeeze(0).squeeze(0).cpu().numpy()
-            clean_spectrogram = np.nan_to_num(spectrogram_np)
-
-            max_samples = 8000
-            waveform_sample_rate = 44100
-            if len(audio_data) > max_samples:
-                step = len(audio_data) // max_samples
-                waveform_data = audio_data[::step]
+            if request.mode == "lite":
+                logits = self.model(specs).mean(dim=0)
+                feature_maps = None
             else:
-                waveform_data = audio_data
+                logits, feature_maps = self.model(specs[:1], return_feature_maps=True)
+                logits = logits[0]
 
-        response = {
-            "predictions": predictions,
-            "visualization": viz_data,
-            "input_spectrogram": {
-                "shape": list(clean_spectrogram.shape),
-                "values": clean_spectrogram.tolist()
-            },
-            "waveform": {
-                "values": waveform_data.tolist(),
-                "sample_rate": waveform_sample_rate,
-                "duration": len(audio_data) / waveform_sample_rate
+        probs = torch.softmax(torch.nan_to_num(logits), dim=0)
+        top_p, top_i = torch.topk(probs, 3)
+        guesses = [
+            {"label": self.classes[i.item()], "confidence": round(p.item(), 4)}
+            for p, i in zip(top_p, top_i)
+        ]
+
+        if request.mode == "lite":
+            return {
+                "status": "unsure" if guesses[0]["confidence"] < UNSURE_BELOW else "ok",
+                "guesses": guesses,
+                "spectrogram": _downsample(specs[0, 0].numpy()),
             }
+
+        # Full mode keeps the original app's response shape.
+        viz = {}
+        for name, tensor in (feature_maps or {}).items():
+            if tensor.dim() == 4:
+                arr = np.nan_to_num(tensor.mean(dim=1).squeeze(0).numpy())
+                viz[name] = {"shape": list(arr.shape), "values": arr.tolist()}
+        spec = np.nan_to_num(specs[0, 0].numpy())
+        step = max(1, len(audio) // 8000)
+        return {
+            "predictions": [{"class": g["label"], "confidence": g["confidence"]} for g in guesses],
+            "visualization": viz,
+            "input_spectrogram": {"shape": list(spec.shape), "values": spec.tolist()},
+            "waveform": {
+                "values": audio[::step].tolist(),
+                "sample_rate": SAMPLE_RATE,
+                "duration": len(audio) / SAMPLE_RATE,
+            },
         }
-        return response
-
-@app.local_entrypoint()
-def main():
-    print("Starting the What's This Sound app")
-    audio_data, sample_rate = sf.read("./vacuum.wav")
-    buffer = io.BytesIO()
-    sf.write(buffer, audio_data, sample_rate, format="WAV")
-    audio_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-    payload = {"data": audio_b64}
-
-    server = AudioClassifier()
-    url = server.inference.get_web_url()
-    response = requests.post(url, json=payload)
-    response.raise_for_status()
-    result = response.json()
-    waveform_info = result.get("waveform", {})
-    if waveform_info:
-        values = waveform_info.get("values", {})
-        print(f"First 10 values: {[round(v, 4) for v in values[:10]]}...")
-        print(f"Duration: {waveform_info.get("duration", 0)}")
-
-    print("Inference result:")
-    for pred in result.get("predictions", []):
-        print(f"  -{pred["class"]} {pred["confidence"]:0.2%}")

@@ -1,12 +1,11 @@
-torch
-modal
-pandas
-torchaudio
-tqdm
-numpy
-tensorboard
-fastapi
-librosa
-pydantic
-soundfile
-requests
+# Pinned to the latest releases on 2026-11-03. Bump together; run pip-audit.
+torch==2.15.0
+torchaudio==2.11.1
+numpy==2.5.4
+pandas==3.1.0
+soundfile==0.14.0
+fastapi[standard]==0.162.0
+pydantic==2.14.2
+tensorboard==2.21.0
+tqdm==4.70.1
+modal==1.6.3

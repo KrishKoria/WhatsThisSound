@@ -62,7 +62,7 @@ export default function ResultsDashboard({
                   <div key={pred.class} className="space-y-2">
                     <div className="flex items-center justify-between text-sm">
                       <div className="flex items-center gap-2 font-medium text-stone-700">
-                        <span className="text-lg" role="img" aria-label={pred.class}>
+                        <span className="text-lg" aria-hidden="true">
                           {getEmojiForClass(pred.class)}
                         </span>
                         <span className="capitalize">

@@ -2,7 +2,6 @@
 
 import React, { useState, useRef, useCallback } from "react";
 import { Upload, Music, Loader2, FileAudio } from "lucide-react";
-import { Button } from "./ui/button";
 import { cn } from "~/lib/utils";
 
 interface UploadZoneProps {
@@ -61,20 +60,16 @@ export default function UploadZone({
     [onFileSelected]
   );
 
-  const handleClick = () => {
-    if (!isLoading) {
-      inputRef.current?.click();
-    }
-  };
-
   return (
-    <div
-      onClick={handleClick}
+    // A label opens its file input natively; the input stays focusable for keyboards.
+    // Dropping a file is a pointer shortcut on top of that, not the only way in.
+    // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <label
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       className={cn(
-        "relative flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-10 text-center transition-all duration-200 ease-in-out",
+        "relative flex cursor-pointer flex-col focus-within:ring-2 focus-within:ring-stone-500 items-center justify-center rounded-xl border-2 border-dashed p-10 text-center transition-all duration-200 ease-in-out",
         isDragging
           ? "border-stone-500 bg-stone-100 scale-[1.01]"
           : "border-stone-200 bg-stone-50/50 hover:bg-stone-100/50 hover:border-stone-300",
@@ -86,7 +81,8 @@ export default function UploadZone({
         ref={inputRef}
         type="file"
         accept=".wav"
-        className="hidden"
+        className="sr-only"
+        aria-label="Upload a WAV file"
         onChange={handleFileInput}
         disabled={isLoading}
       />
@@ -126,6 +122,6 @@ export default function UploadZone({
           </div>
         </div>
       )}
-    </div>
+    </label>
   );
 }
