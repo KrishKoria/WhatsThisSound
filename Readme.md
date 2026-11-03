@@ -179,7 +179,7 @@ modal run main.py
 - **Samples**: 2000 audio clips (40 per class)
 - **Duration**: 5 seconds per clip
 - **Format**: 44.1kHz WAV files
-- **Split**: Fold 5 used for validation, folds 1-4 for training
+- **Split**: folds 1-4 train, fold 5 is held out and scored once (see below)
 
 ### Sound Categories Include:
 
@@ -191,11 +191,21 @@ modal run main.py
 
 ## Model Performance
 
-- **Architecture**: Custom ResNet-inspired CNN
-- **Parameters**: ~11M trainable parameters
-- **Expected Accuracy**: 85-90% on ESC-50 validation set
-- **Inference Time**: <100ms per audio file
-- **Input**: 5-second audio clips (or shorter)
+Measured on ESC-50 fold 5, which never influences training or model choice:
+
+| Run | Trained on | How the model was chosen | Top-1 | Top-3 |
+| --- | --- | --- | --- | --- |
+| r1 | folds 1-3 | best epoch on fold 4 | 73.0% | 86.75% |
+| **r2 (deployed)** | folds 1-4 | fixed 100 epochs, the count r1 settled on | **78.25%** | **88.5%** |
+
+- **Architecture**: ResNet-style CNN (3-4-6-3 residual blocks)
+- **Parameters**: 21.3M trainable
+- **Input**: normalised log-mel spectrogram of a 5-second window; longer clips are split into overlapping windows and averaged
+- **Training**: mixup, SpecAugment and laptop-mic augmentation (gain, time shift, cheap-mic EQ, room noise)
+- **Inference**: about 0.1s per window on CPU; the Modal endpoint answers in 2-3s warm, around 10s from cold
+- **Guards** (lite mode): clips quieter than -50 dBFS return `quiet`; a top guess under 35% returns `unsure`
+
+Earlier versions picked the best epoch on fold 5 and reported accuracy on the same fold, so their numbers were optimistic.
 
 ## API Reference
 
