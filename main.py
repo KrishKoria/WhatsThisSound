@@ -10,6 +10,8 @@ CPU container costs a fraction of an A10G for a portfolio's traffic.
 
 import base64
 import io
+import json
+from pathlib import Path
 
 import modal
 
@@ -32,7 +34,7 @@ with image.imports():
     import torchaudio.functional as AF
 
     from audio import QUIET_DBFS, SAMPLE_RATE, UNSURE_BELOW, LogMel, rms_dbfs, windows
-    from model import AudioCNN
+    from model import AudioCNN, ensemble_probs
 
 MAX_SECONDS = 12  # anything longer is trimmed, not rejected
 
@@ -55,11 +57,20 @@ def _downsample(spec, rows: int = 32, cols: int = 64) -> list[list[float]]:
 class AudioClassifier:
     @modal.enter()
     def load(self):
-        ckpt = torch.load("/models/best_model.pth", map_location="cpu")
-        self.classes = ckpt["classes"]
-        self.model = AudioCNN(num_classes=len(self.classes))
-        self.model.load_state_dict(ckpt["model_state_dict"])
-        self.model.eval()
+        # serving.json lists the ensemble: {"models": [paths], "crop_seconds": x}.
+        # Without it, the single best_model.pth is served as before.
+        manifest = Path("/models/serving.json")
+        spec = json.loads(manifest.read_text()) if manifest.exists() else {"models": ["/models/best_model.pth"]}
+        self.models = []
+        for path in spec["models"]:
+            ckpt = torch.load(path, map_location="cpu")
+            width = ckpt.get("config", {}).get("width", 64)
+            m = AudioCNN(num_classes=len(ckpt["classes"]), width=width)
+            m.load_state_dict(ckpt["model_state_dict"])
+            self.models.append(m.eval())
+            self.classes = ckpt["classes"]
+        crop = float(spec.get("crop_seconds", 0) or 0)
+        self.crop_frames = int(crop * SAMPLE_RATE / 512) + 1 if crop else 0
         self.to_mel = LogMel()
         torch.set_num_threads(2)
 
@@ -87,14 +98,13 @@ class AudioClassifier:
         specs = torch.stack([self.to_mel(w) for w in windows(wave)])
 
         with torch.no_grad():
-            if mode == "lite":
-                logits = self.model(specs).mean(dim=0)
-                feature_maps = None
-            else:
-                logits, feature_maps = self.model(specs[:1], return_feature_maps=True)
-                logits = logits[0]
+            # Every model and every 5s window votes; the first model draws the feature maps.
+            probs = ensemble_probs(self.models, specs, self.crop_frames).mean(dim=0)
+            feature_maps = None
+            if mode == "full":
+                _, feature_maps = self.models[0](specs[:1], return_feature_maps=True)
 
-        probs = torch.softmax(torch.nan_to_num(logits), dim=0)
+        probs = torch.nan_to_num(probs)
         top_p, top_i = torch.topk(probs, 3)
         guesses = [
             {"label": self.classes[i.item()], "confidence": round(p.item(), 4)}

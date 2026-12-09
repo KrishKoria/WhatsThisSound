@@ -93,3 +93,18 @@ class AudioCNN(nn.Module):
             x = self.dropout(x)
             x = self.fc(x)
             return x, feature_maps
+
+
+def ensemble_probs(models, x, crop_frames=0):
+    """Mean softmax over models, and over half-overlapping crops of `crop_frames`
+    spectrogram frames when set. Training scores and the endpoint both use this."""
+    if crop_frames and x.shape[-1] > crop_frames:
+        starts = list(range(0, x.shape[-1] - crop_frames + 1, crop_frames // 2))
+        views = [x[..., s : s + crop_frames] for s in starts]
+    else:
+        views = [x]
+    probs = 0
+    for m in models:
+        for v in views:
+            probs = probs + torch.softmax(m(v), dim=1)
+    return probs / (len(models) * len(views))

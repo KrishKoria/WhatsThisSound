@@ -18,7 +18,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from audio import CLIP_SAMPLES, SAMPLE_RATE, LogMel, augment, fit_length
-from model import AudioCNN
+from model import AudioCNN, ensemble_probs
 
 TRAIN_FOLDS = {1, 2, 3}
 VAL_FOLD = 4
@@ -212,17 +212,7 @@ def seed_everything(seed: int):
 
 
 def predict(models, x, crop_frames: int = 0):
-    """Mean softmax over models, and over half-overlapping crops when crop_frames is set."""
-    if crop_frames and x.shape[-1] > crop_frames:
-        starts = list(range(0, x.shape[-1] - crop_frames + 1, crop_frames // 2))
-        views = [x[..., s : s + crop_frames] for s in starts]
-    else:
-        views = [x]
-    probs = 0
-    for m in models:
-        for v in views:
-            probs = probs + torch.softmax(m(v), dim=1)
-    return probs / (len(models) * len(views))
+    return ensemble_probs(models, x, crop_frames)
 
 
 def score_loader(models, loader, device, crop_frames: int = 0):
