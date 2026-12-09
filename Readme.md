@@ -79,14 +79,14 @@ This project implements an end-to-end audio classification pipeline that:
 - **Optimization**:
   - AdamW optimizer
   - OneCycleLR scheduler
-  - 100 epochs with early stopping
+  - 100 epochs; r1 picks the best epoch on fold 4, the final run trains a fixed 100 epochs
 
 ## Setup and Installation
 
 ### Prerequisites
 
-- Python 3.8+
-- Node.js 18+
+- Python 3.10+ (for the Modal client; training and inference run on Python 3.12 in Modal)
+- Node.js 20.9+ (required by Next.js 16)
 - Modal account (for cloud deployment)
 - pnpm (for frontend dependencies)
 
@@ -196,7 +196,7 @@ Measured on ESC-50 fold 5, which never influences training or model choice:
 | Run | Trained on | How the model was chosen | Top-1 | Top-3 |
 | --- | --- | --- | --- | --- |
 | r1 | folds 1-3 | best epoch on fold 4 | 73.0% | 86.75% |
-| **r2 (deployed)** | folds 1-4 | fixed 100 epochs, the count r1 settled on | **78.25%** | **88.5%** |
+| **r2 (deployed)** | folds 1-4 | fixed 100 epochs, no epoch picking | **78.25%** | **88.5%** |
 
 - **Architecture**: ResNet-style CNN (3-4-6-3 residual blocks)
 - **Parameters**: 21.3M trainable
