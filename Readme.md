@@ -34,7 +34,7 @@ This project implements an end-to-end audio classification pipeline that:
 
 - Modal-hosted FastAPI endpoint for real-time inference
 - Processes WAV files uploaded as base64 strings
-- Returns top-3 predictions with confidence scores
+- Averages the ensemble listed in `serving.json` and returns top-3 predictions with confidence scores
 - Extracts and returns feature maps for visualization
 - Automatically resamples audio to 44.1kHz for consistency
 
@@ -147,13 +147,17 @@ This project implements an end-to-end audio classification pipeline that:
 ### Training a New Model
 
 ```bash
-modal run train.py
+modal run train.py                         # single run (r1 / r2 style)
+modal run train.py::batch --jobs jobs.json # parallel experiments, final runs and scoring
 ```
 
-- Downloads ESC-50 dataset automatically
-- Trains for 100 epochs with validation
-- Saves best model to Modal volume
-- Logs training metrics to TensorBoard
+`batch` reads a JSON list of jobs:
+
+- `{"kind": "exp", "name": ..., "cfg": {...}}` trains on folds 1-3 and scores fold 4 only
+- `{"kind": "final", "name": ..., "cfg": {...}}` trains on folds 1-4 for fixed epochs and saves `/models/final/<name>.pth`
+- `{"kind": "score", "name": ..., "paths": [...], "fold": 5}` scores one model or an ensemble
+
+Config keys: `width` (64), `crop_seconds` (0), `epochs` (100), `seed`, `swa_from` (0). The endpoint serves the models listed in `/models/serving.json` (`{"models": [paths], "crop_seconds": 0}`), or `best_model.pth` when that file is absent.
 
 ### Running Inference
 
@@ -196,13 +200,32 @@ Measured on ESC-50 fold 5, which never influences training or model choice:
 | Run | Trained on | How the model was chosen | Top-1 | Top-3 |
 | --- | --- | --- | --- | --- |
 | r1 | folds 1-3 | best epoch on fold 4 | 73.0% | 86.75% |
-| **r2 (deployed)** | folds 1-4 | fixed 100 epochs, no epoch picking | **78.25%** | **88.5%** |
+| r2 | folds 1-4 | fixed 100 epochs, no epoch picking | 78.25% | 88.5% |
+| **ensemble (deployed)** | folds 1-4 | 5 seeds, fixed 100 epochs, recipe chosen on fold 4 | **80.0%** | **91.25%** |
+
+For reference: people score 81.3% on ESC-50 (Piczak, 2015), and the best published model trained from scratch scores 86.5% (as cited by Gong et al., 2021). Both average all five folds; these numbers are one fold.
+
+### Recipe search
+
+Every candidate change was trained on folds 1-3 and judged on fold 4, two seeds each, so fold 5 stayed untouched until the final score. Fold-4 top-1:
+
+| Change | Fold 4 |
+| --- | --- |
+| Baseline, one model (mean of 5 seeds) | 81.9% |
+| Train on random 2.5 s crops | 79.4% |
+| Width 32 (5.3M parameters) | 79.9% |
+| Stochastic weight averaging over the last epochs | no gain |
+| 150 epochs instead of 100 | 82.1% (no gain) |
+| Average of 2 seeds | 84.25% |
+| Average of 5 seeds | 84.75% |
+
+The locked recipe (width 64, full clips, 100 epochs, no SWA, 5 seeds) was then trained on folds 1-4 and scored once on fold 5. Seed 1 alone scores 78.5% there; the average of all five scores 80.0%.
 
 - **Architecture**: ResNet-style CNN (3-4-6-3 residual blocks)
 - **Parameters**: 21.3M trainable
 - **Input**: normalised log-mel spectrogram of a 5-second window; longer clips are split into overlapping windows and averaged
 - **Training**: mixup, SpecAugment and laptop-mic augmentation (gain, time shift, cheap-mic EQ, room noise)
-- **Inference**: about 0.1s per window on CPU; the Modal endpoint answers in 2-3s warm, around 10s from cold
+- **Inference**: the five models' softmax outputs are averaged; the Modal endpoint answers lite requests in about 3s warm and full requests (with feature maps) in 7-8s, longer from cold
 - **Guards** (lite mode): clips quieter than -50 dBFS return `quiet`; a top guess under 35% returns `unsure`
 
 Earlier versions picked the best epoch on fold 5 and reported accuracy on the same fold, so their numbers were optimistic.

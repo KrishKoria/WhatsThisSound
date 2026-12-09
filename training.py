@@ -274,6 +274,9 @@ def fit(cfg: dict, folds: set[int], val_fold: int | None, tag: str):
             acc, _ = score_loader([model], val_dl, device)
             writer.add_scalar("acc/val", acc, epoch)
             print(f"{tag} epoch {epoch + 1}: loss {running / len(train_dl):.4f} val {acc:.2%}", flush=True)
+        elif val_dl is None:
+            # Final runs have no fold to score; print the loss so progress is visible.
+            print(f"{tag} epoch {epoch + 1}: loss {running / len(train_dl):.4f}", flush=True)
 
     if swa is not None:
         torch.optim.swa_utils.update_bn(train_dl, swa, device=device)
