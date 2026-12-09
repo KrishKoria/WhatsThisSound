@@ -33,21 +33,23 @@ class ResidualBlock(nn.Module):
         return out
 
 class AudioCNN(nn.Module):
-    def __init__(self, num_classes=50):
+    def __init__(self, num_classes=50, width=64):
+        """`width` is the first stage's channel count; stages double it (64 -> 64/128/256/512)."""
         super().__init__()
+        c1, c2, c3, c4 = width, width * 2, width * 4, width * 8
         self.conv1 = nn.Sequential(
-            nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False),
-            nn.BatchNorm2d(64),
+            nn.Conv2d(1, c1, kernel_size=7, stride=2, padding=3, bias=False),
+            nn.BatchNorm2d(c1),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(3, stride=2, padding=1)
         )
-        self.layer1 = nn.ModuleList([ResidualBlock(64, 64) for _ in range(3)])
-        self.layer2 = nn.ModuleList([ResidualBlock(64 if i == 0 else 128, 128, stride=2 if i==0 else 1) for i in range(4)])
-        self.layer3 = nn.ModuleList([ResidualBlock(128 if i == 0 else 256 , 256, stride=2 if i==0 else 1) for i in range(6)])
-        self.layer4 = nn.ModuleList([ResidualBlock(256 if i == 0 else 512, 512, stride=2 if i==0 else 1) for i in range(3)])
+        self.layer1 = nn.ModuleList([ResidualBlock(c1, c1) for _ in range(3)])
+        self.layer2 = nn.ModuleList([ResidualBlock(c1 if i == 0 else c2, c2, stride=2 if i == 0 else 1) for i in range(4)])
+        self.layer3 = nn.ModuleList([ResidualBlock(c2 if i == 0 else c3, c3, stride=2 if i == 0 else 1) for i in range(6)])
+        self.layer4 = nn.ModuleList([ResidualBlock(c3 if i == 0 else c4, c4, stride=2 if i == 0 else 1) for i in range(3)])
         self.average_pool = nn.AdaptiveAvgPool2d((1, 1))
         self.dropout = nn.Dropout(0.5)
-        self.fc = nn.Linear(512, num_classes)
+        self.fc = nn.Linear(c4, num_classes)
 
     def forward(self, x, return_feature_maps=False):
         if not return_feature_maps:

@@ -1,6 +1,7 @@
 """ESC-50 training loop. Imported only inside the Modal container (see train.py)."""
 
 import json
+import random
 from datetime import datetime
 from pathlib import Path
 
@@ -25,8 +26,9 @@ TEST_FOLD = 5
 
 
 class ESC50(Dataset):
-    def __init__(self, root: Path, folds: set[int], train: bool):
+    def __init__(self, root: Path, folds: set[int], train: bool, crop_seconds: float = 0.0):
         meta = pd.read_csv(root / "meta" / "esc50.csv")
+        self.crop = int(crop_seconds * SAMPLE_RATE)
         self.classes = sorted(meta["category"].unique())
         index = {c: i for i, c in enumerate(self.classes)}
         self.rows = meta[meta["fold"].isin(folds)].reset_index(drop=True)
@@ -47,10 +49,25 @@ class ESC50(Dataset):
         wave = fit_length(torch.from_numpy(data).unsqueeze(0), CLIP_SAMPLES)
         if self.train:
             wave = augment(wave)
+            if self.crop:
+                wave = random_crop(wave, self.crop)
         spec = self.to_mel(wave)
         if self.train:
             spec = self.spec_augment(spec)
         return spec, self.labels[i]
+
+
+def random_crop(wave: torch.Tensor, n: int) -> torch.Tensor:
+    """A random n-sample crop; redrawn once if it is near-silent, since many
+    ESC-50 clips are padded with silence and a silent crop has no label."""
+    total = wave.shape[-1]
+    clip_rms = wave.pow(2).mean().sqrt()
+    for _ in range(2):
+        s = random.randint(0, total - n)
+        crop = wave[..., s : s + n]
+        if crop.pow(2).mean().sqrt() >= 0.1 * clip_rms:
+            break
+    return crop
 
 
 def mixup(x, y):
@@ -176,3 +193,157 @@ def run(epochs: int, run_name: str, commit, final: bool = False) -> dict:
     writer.close()
     print(json.dumps(metrics, indent=2))
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Recipe search. Fold 5 is never loaded by `experiment` or `final`; only
+# `score` reads it, once, for the finished ensemble.
+# ---------------------------------------------------------------------------
+
+DEFAULTS = {"width": 64, "crop_seconds": 0.0, "epochs": 100, "seed": 0, "swa_from": 0.0}
+HOP = 512  # LogMel hop length
+
+
+def seed_everything(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def predict(models, x, crop_frames: int = 0):
+    """Mean softmax over models, and over half-overlapping crops when crop_frames is set."""
+    if crop_frames and x.shape[-1] > crop_frames:
+        starts = list(range(0, x.shape[-1] - crop_frames + 1, crop_frames // 2))
+        views = [x[..., s : s + crop_frames] for s in starts]
+    else:
+        views = [x]
+    probs = 0
+    for m in models:
+        for v in views:
+            probs = probs + torch.softmax(m(v), dim=1)
+    return probs / (len(models) * len(views))
+
+
+def score_loader(models, loader, device, crop_frames: int = 0):
+    for m in models:
+        m.eval()
+    correct = top3 = total = 0
+    with torch.no_grad():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            p = predict(models, x, crop_frames)
+            correct += (p.argmax(1) == y).sum().item()
+            top3 += (p.topk(3, dim=1).indices == y[:, None]).any(1).sum().item()
+            total += y.size(0)
+    return round(correct / total, 4), round(top3 / total, 4)
+
+
+def fit(cfg: dict, folds: set[int], val_fold: int | None, tag: str):
+    """Trains one model with a fixed recipe and keeps the last epoch (no epoch
+    picking). Returns the model, the SWA model if asked for, and the loaders."""
+    cfg = {**DEFAULTS, **cfg}
+    seed_everything(cfg["seed"])
+    root = Path("/opt/esc50-data")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    writer = SummaryWriter(f"/models/tensorboard_logs/{tag}")
+
+    train_ds = ESC50(root, folds, train=True, crop_seconds=cfg["crop_seconds"])
+    kw = dict(batch_size=64, num_workers=6, pin_memory=True, persistent_workers=True)
+    train_dl = DataLoader(train_ds, shuffle=True, drop_last=True, **kw)
+    val_dl = DataLoader(ESC50(root, {val_fold}, train=False), **kw) if val_fold else None
+
+    model = AudioCNN(num_classes=len(train_ds.classes), width=cfg["width"]).to(device)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+    optimizer = optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.01)
+    epochs = cfg["epochs"]
+    scheduler = OneCycleLR(optimizer, max_lr=2e-3, epochs=epochs, steps_per_epoch=len(train_dl), pct_start=0.1)
+    swa_start = int(epochs * cfg["swa_from"]) if cfg["swa_from"] else None
+    swa = torch.optim.swa_utils.AveragedModel(model) if swa_start is not None else None
+
+    for epoch in range(epochs):
+        model.train()
+        running = 0.0
+        for x, y in train_dl:
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            if np.random.random() > 0.5:
+                x, ya, yb, lam = mixup(x, y)
+                out = model(x)
+                loss = lam * criterion(out, ya) + (1 - lam) * criterion(out, yb)
+            else:
+                loss = criterion(model(x), y)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+            running += loss.item()
+        if swa is not None and epoch >= swa_start:
+            swa.update_parameters(model)
+        writer.add_scalar("loss/train", running / len(train_dl), epoch)
+        if val_dl is not None and (epoch % 5 == 4 or epoch == epochs - 1):
+            acc, _ = score_loader([model], val_dl, device)
+            writer.add_scalar("acc/val", acc, epoch)
+            print(f"{tag} epoch {epoch + 1}: loss {running / len(train_dl):.4f} val {acc:.2%}", flush=True)
+
+    if swa is not None:
+        torch.optim.swa_utils.update_bn(train_dl, swa, device=device)
+    writer.close()
+    return cfg, model, (swa.module if swa is not None else None), train_ds.classes, val_dl, device
+
+
+def save(path: str, model, cfg: dict, classes):
+    torch.save(
+        {"model_state_dict": model.state_dict(), "classes": classes, "config": cfg, "preprocess": "logmel-norm-v2"},
+        path,
+    )
+
+
+def experiment(cfg: dict, name: str, commit) -> dict:
+    """Folds 1-3 train, fold 4 judges. Fold 5 is not loaded."""
+    Path("/models/exp").mkdir(exist_ok=True)
+    cfg, model, swa, classes, val_dl, device = fit(cfg, TRAIN_FOLDS, VAL_FOLD, f"exp_{name}")
+    crop_frames = int(cfg["crop_seconds"] * SAMPLE_RATE / HOP) + 1 if cfg["crop_seconds"] else 0
+    result = {"name": name, "config": cfg, "fold4_full": score_loader([model], val_dl, device)}
+    if crop_frames:
+        result["fold4_crops"] = score_loader([model], val_dl, device, crop_frames)
+    save(f"/models/exp/{name}.pth", model, cfg, classes)
+    if swa is not None:
+        result["fold4_swa_full"] = score_loader([swa], val_dl, device)
+        if crop_frames:
+            result["fold4_swa_crops"] = score_loader([swa], val_dl, device, crop_frames)
+        save(f"/models/exp/{name}_swa.pth", swa, cfg, classes)
+    Path(f"/models/exp/{name}.json").write_text(json.dumps(result, indent=2))
+    commit()
+    print(json.dumps(result), flush=True)
+    return result
+
+
+def final(cfg: dict, name: str, use_swa: bool, commit) -> str:
+    """Folds 1-4 train with a recipe fixed in advance. No scoring here."""
+    Path("/models/final").mkdir(exist_ok=True)
+    cfg, model, swa, classes, _, _ = fit(cfg, TRAIN_FOLDS | {VAL_FOLD}, None, f"final_{name}")
+    path = f"/models/final/{name}.pth"
+    save(path, swa if (use_swa and swa is not None) else model, cfg, classes)
+    commit()
+    return path
+
+
+def load_models(paths: list[str], device):
+    models, classes = [], None
+    for p in paths:
+        ck = torch.load(p, map_location=device)
+        m = AudioCNN(num_classes=len(ck["classes"]), width=ck["config"]["width"]).to(device)
+        m.load_state_dict(ck["model_state_dict"])
+        models.append(m.eval())
+        classes = ck["classes"]
+    return models, classes
+
+
+def score(paths: list[str], fold: int, crop_seconds: float = 0.0) -> dict:
+    """Ensemble accuracy on one fold. The only function that ever reads fold 5."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    models, _ = load_models(paths, device)
+    dl = DataLoader(ESC50(Path("/opt/esc50-data"), {fold}, train=False), batch_size=64, num_workers=4)
+    crop_frames = int(crop_seconds * SAMPLE_RATE / HOP) + 1 if crop_seconds else 0
+    acc, top3 = score_loader(models, dl, device, crop_frames)
+    return {"fold": fold, "models": len(paths), "crop_seconds": crop_seconds, "accuracy": acc, "top3": top3}
